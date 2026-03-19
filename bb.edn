@@ -1,0 +1,236 @@
+{:paths ["."]
+ :tasks
+ {;; ── Path constants / shared helpers ──────────────────────────────────────
+  ;; All paths relative to infrastructure/plugins/installer/ (where bb.edn lives).
+
+  :init
+  (do
+    (require '[babashka.fs      :as fs]
+             '[babashka.process :as proc]
+             '[clojure.java.io  :as io]
+             '[clojure.string   :as str])
+
+    ;; ── DEV OVERRIDE ──────────────────────────────────────────────────────────
+    ;; Set to the absolute path of infrastructure/ when running from outside
+    ;; the symlinked location. Set to nil before shipping.
+    ;; e.g. "/home/chris/Lab/github/spellbook/infrastructure"
+    (def dev-infra-override "/home/chris/Lab/github/spellbook/infrastructure")
+    ;; ──────────────────────────────────────────────────────────────────────────
+
+    (def installer-dir (str (fs/absolutize ".")))
+    (def bin-dir       (str (fs/path installer-dir "bin")))
+    (def target-dir    (str (fs/path installer-dir "target")))
+    (def dist-dir      (str (fs/path installer-dir "dist")))
+
+    ;; Two levels up from installer/ → infrastructure/
+    (def infra-dir   (or dev-infra-override (str (fs/absolutize "../.."))))
+    (def scripts-src (str (fs/path infra-dir "scripts")))
+    (def rituals-src (str (fs/path infra-dir "rituals")))
+
+    (def excluded-dirs  #{"old" "export" "__pycache__"})
+    (def excluded-files #{"bb-linux" "bb-mac" "bb.exe"})
+
+    ;; NOTE: no #() anonymous fns — bb.edn is EDN-parsed before :init runs,
+    ;; and #() is not valid EDN. Use (fn [...] ...) everywhere.
+
+    (defn platform-dir [platform]
+      (str (fs/path target-dir platform)))
+
+    (defn platform-resources [platform]
+      (str (fs/path (platform-dir platform) "resources")))
+
+    (defn platform-jar [platform]
+      (str (fs/path (platform-dir platform) "spellbook.jar")))
+
+    (defn collect-files [dir ext-pred]
+      (->> (fs/list-dir dir)
+           (remove (fn [f]
+                     (and (fs/directory? f)
+                          (excluded-dirs (str (fs/file-name f))))))
+           (filter fs/regular-file?)
+           (map    (fn [f] (str (fs/file-name f))))
+           (remove excluded-files)
+           (filter ext-pred)
+           sort))
+
+    (defn human-size [path]
+      (let [b (fs/size path)]
+        (cond (> b 1048576) (format "%.1f MB" (/ b 1048576.0))
+              (> b 1024)    (format "%.1f KB" (/ b 1024.0))
+              :else         (str b " B"))))
+
+    (defn windows-os? []
+      (str/starts-with? (str/lower-case (System/getProperty "os.name")) "windows"))
+
+    (defn sh! [& cmd]
+      (let [result (deref (proc/process (vec cmd) {:out :inherit :err :inherit}))]
+        (when-not (zero? (:exit result))
+          (throw (ex-info (str "Command failed: " (str/join " " cmd))
+                          {:exit (:exit result)})))))
+
+    (defn copy-files! [file-names src-dir dest-dir label]
+      (doseq [fname file-names]
+        (fs/copy (str (fs/path src-dir  fname))
+                 (str (fs/path dest-dir fname))
+                 {:replace-existing true})
+        (println (str "    + " label "/" fname))))
+
+    (defn write-manifest! [dir file-names]
+      (spit (str (fs/path dir "MANIFEST"))
+            (str/join "\n" file-names)))
+
+    (defn concat-files! [sources dest-path]
+      (with-open [out (java.io.FileOutputStream. dest-path)]
+        (doseq [src sources]
+          (with-open [in (java.io.FileInputStream. src)]
+            (io/copy in out)))))
+
+    (defn stage-for! [platform bb-bin-name]
+      (println (str "[*] Staging resources for " platform "..."))
+      (when-not (fs/exists? scripts-src)
+        (throw (ex-info (str "scripts/ dir not found: " scripts-src) {})))
+      (when-not (fs/exists? rituals-src)
+        (throw (ex-info (str "rituals/ dir not found: " rituals-src) {})))
+      (let [res-dir     (platform-resources platform)
+            res-scripts (str (fs/path res-dir "scripts"))
+            res-rituals (str (fs/path res-dir "rituals"))
+            scripts     (collect-files
+                          scripts-src
+                          (fn [n]
+                            (and (or (str/ends-with? n ".py")
+                                     (str/ends-with? n ".sh")
+                                     (str/ends-with? n ".clj"))
+                                 ;; The CLI entrypoint is the uberjar's main —
+                                 ;; it doesn't need to be a resource too.
+                                 (not= n "spellbook_cli.clj"))))
+            rituals     (collect-files
+                          rituals-src
+                          (fn [n] (str/ends-with? n ".ritual")))]
+        (fs/create-dirs res-scripts)
+        (fs/create-dirs res-rituals)
+        (println "    Scripts:")
+        (copy-files! scripts scripts-src res-scripts "scripts")
+        (write-manifest! res-scripts scripts)
+        (println "    Rituals:")
+        (copy-files! rituals rituals-src res-rituals "rituals")
+        (write-manifest! res-rituals rituals)
+        (println "    BB binary:")
+        (let [src (str (fs/path bin-dir bb-bin-name))]
+          (when-not (fs/exists? src)
+            (throw (ex-info (str "bin/" bb-bin-name " not found: " src) {})))
+          (fs/copy src (str (fs/path res-scripts bb-bin-name)) {:replace-existing true})
+          (println (str "    + scripts/" bb-bin-name))))
+      (println (str "[OK] Resources staged for " platform "."))
+      (println))
+
+    (defn build-uberjar-for! [platform]
+      (println (str "[*] Building uberjar for " platform "..."))
+      (let [jar      (platform-jar platform)
+            res-dir  (platform-resources platform)
+            bb       (if (windows-os?) "bb.exe" "bb")
+            sep      (if (windows-os?) ";" ":")
+            classpath (str scripts-src sep res-dir)]
+        (when (fs/exists? jar) (fs/delete jar))
+        (sh! bb "uberjar" jar "--classpath" classpath "-m" "spellbook-cli")
+        (println (str "[OK] Uberjar → " jar " (" (human-size jar) ")"))
+        (println))))
+
+  ;; ── clean ─────────────────────────────────────────────────────────────────
+  clean
+  {:doc "Remove all build artifacts (target/ and dist/)"
+   :task (do
+           (doseq [d [target-dir dist-dir]]
+             (when (fs/exists? d)
+               (fs/delete-tree d)
+               (println (str "[OK] Removed: " d))))
+           (println "Clean complete."))}
+
+  ;; ── per-platform stage tasks ───────────────────────────────────────────────
+  stage-linux
+  {:doc "Stage scripts, rituals, and bb-linux into target/linux/resources/"
+   :task (stage-for! "linux" "bb-linux")}
+
+  stage-macos
+  {:doc "Stage scripts, rituals, and bb-mac into target/macos/resources/"
+   :task (stage-for! "macos" "bb-mac")}
+
+  stage-windows
+  {:doc "Stage scripts, rituals, and bb.exe into target/windows/resources/"
+   :task (stage-for! "windows" "bb.exe")}
+
+  ;; ── per-platform uberjar tasks ─────────────────────────────────────────────
+  uberjar-linux
+  {:doc "Build target/linux/spellbook.jar"
+   :depends [stage-linux]
+   :task (build-uberjar-for! "linux")}
+
+  uberjar-macos
+  {:doc "Build target/macos/spellbook.jar"
+   :depends [stage-macos]
+   :task (build-uberjar-for! "macos")}
+
+  uberjar-windows
+  {:doc "Build target/windows/spellbook.jar"
+   :depends [stage-windows]
+   :task (build-uberjar-for! "windows")}
+
+  ;; ── dist-linux ────────────────────────────────────────────────────────────
+  dist-linux
+  {:doc "Prepend bb-linux to the uberjar → a self-contained Linux binary"
+   :depends [uberjar-linux]
+   :task (let [bb-bin (str (fs/path bin-dir "bb-linux"))
+               out    (str (fs/path dist-dir "spellbook-linux"))]
+           (println "[*] Building Linux binary...")
+           (fs/create-dirs dist-dir)
+           ;; ZIP is read from the end of the file — prepending the ELF binary
+           ;; is harmless; babashka detects the trailing ZIP on startup.
+           (concat-files! [bb-bin (platform-jar "linux")] out)
+           (fs/set-posix-file-permissions out "rwxr-xr-x")
+           (println (str "[OK] Linux  → " out " (" (human-size out) ")"))
+           (println))}
+
+  ;; ── dist-macos ────────────────────────────────────────────────────────────
+  dist-macos
+  {:doc "Prepend bb-mac to the uberjar → a self-contained macOS binary"
+   :depends [uberjar-macos]
+   :task (let [bb-bin (str (fs/path bin-dir "bb-mac"))
+               out    (str (fs/path dist-dir "spellbook-macos"))]
+           (println "[*] Building macOS binary...")
+           (fs/create-dirs dist-dir)
+           (concat-files! [bb-bin (platform-jar "macos")] out)
+           (fs/set-posix-file-permissions out "rwxr-xr-x")
+           (println (str "[OK] macOS  → " out " (" (human-size out) ")"))
+           (println))}
+
+  ;; ── dist-windows ──────────────────────────────────────────────────────────
+  ;; PE format is read from the beginning; ZIP is read from the end.
+  ;; Babashka detects the trailing ZIP signature on startup — same trick as
+  ;; Linux/macOS, no SFX module or extraction step required.
+  dist-windows
+  {:doc "Prepend bb.exe to the uberjar → a self-contained Windows executable"
+   :depends [uberjar-windows]
+   :task (let [bb-bin (str (fs/path bin-dir "bb.exe"))
+               out    (str (fs/path dist-dir "spellbook.exe"))]
+           (println "[*] Building Windows executable...")
+           (fs/create-dirs dist-dir)
+           (concat-files! [bb-bin (platform-jar "windows")] out)
+           (println (str "[OK] Windows → " out " (" (human-size out) ")"))
+           (println))}
+
+  ;; ── aggregate tasks ───────────────────────────────────────────────────────
+  dist
+  {:doc "Build distributions for all three platforms"
+   :depends [dist-linux dist-macos dist-windows]
+   :task (do
+           (println "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+           (println "✦ All distributions ready:")
+           (doseq [f ["spellbook-linux" "spellbook-macos" "spellbook.exe"]]
+             (let [p (str (fs/path dist-dir f))]
+               (when (fs/exists? p)
+                 (println (str "    " p " (" (human-size p) ")")))))
+           (println "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))}
+
+  dist-unix
+  {:doc "Build Linux and macOS only"
+   :depends [dist-linux dist-macos]
+   :task (println "✦ Unix distributions ready in dist/")}}}
